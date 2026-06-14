@@ -98,25 +98,73 @@ def load_problem(path: str, max_dim: int | None = None):
     KernelBench shapes are huge (e.g. 4096x393216), which is intractable to
     simulate symbolically. `max_dim` caps every input dimension so inductor
     generates a small, structurally-identical kernel we can actually check —
-    the equivalence proof is for that shape (as VOLTA also fixes a small N)."""
+    the equivalence proof is for that shape (as VOLTA also fixes a small N).
+
+    The cap is applied at TENSOR-CREATION time (we patch torch.rand/randn/... while
+    get_inputs() runs), so a 6.4 GB tensor is never materialized just to be
+    sliced away. `get_init_inputs()` (model construction) runs UNPATCHED so
+    weight shapes stay self-consistent; a residual slice catches anything the
+    patch missed."""
     spec = importlib.util.spec_from_file_location("kb_problem", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     init_args = mod.get_init_inputs() if hasattr(mod, "get_init_inputs") else []
     model = mod.Model(*init_args)
-    inputs = mod.get_inputs()
-    if max_dim is not None:
-        inputs = [_shrink(t, max_dim) for t in inputs]
+    if max_dim is None:
+        return model, mod.get_inputs()
+    with _cap_new_tensor_dims(max_dim):
+        inputs = mod.get_inputs()
+    inputs = [_shrink(t, max_dim) for t in inputs]
     return model, inputs
 
 
 def _shrink(t, max_dim: int):
-    import torch
     if not hasattr(t, "shape"):
         return t
+    if all(s <= max_dim for s in t.shape):
+        return t
     sl = tuple(slice(0, min(s, max_dim)) for s in t.shape)
-    out = t[sl].contiguous()
-    return out
+    return t[sl].contiguous()
+
+
+import contextlib
+
+
+@contextlib.contextmanager
+def _cap_new_tensor_dims(max_dim: int):
+    """Patch torch tensor-creation factories so every dimension is capped at
+    `max_dim` for the duration — the huge input is never allocated."""
+    import torch
+
+    def cap(size):
+        return tuple(min(int(s), max_dim) for s in size)
+
+    factories = ("rand", "randn", "empty", "zeros", "ones")
+    orig = {n: getattr(torch, n) for n in factories}
+    orig_randint = torch.randint
+    orig_full = torch.full
+
+    def wrap(fn):
+        def inner(*args, **kw):
+            if args and not isinstance(args[0], (int,)):   # single tuple/Size arg
+                return fn(cap(args[0]), *args[1:], **kw)
+            if args and all(isinstance(a, int) for a in args):  # *size ints
+                return fn(*cap(args), **kw)
+            return fn(*args, **kw)
+        return inner
+
+    try:
+        for n in factories:
+            setattr(torch, n, wrap(orig[n]))
+        torch.randint = lambda *a, **k: orig_randint(
+            *a[:-1], cap(a[-1]), **k) if a and not isinstance(a[-1], int) else orig_randint(*a, **k)
+        torch.full = lambda size, *a, **k: orig_full(cap(size), *a, **k)
+        yield
+    finally:
+        for n, fn in orig.items():
+            setattr(torch, n, fn)
+        torch.randint = orig_randint
+        torch.full = orig_full
 
 
 def build_config(ptx: str, *, nthreads: int | None = None, size: int = 4096,

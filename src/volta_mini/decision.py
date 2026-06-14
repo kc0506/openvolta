@@ -67,7 +67,13 @@ def _piecewise_is_zero(expr: sp.Expr) -> bool:
 
 
 def equal(f: sp.Expr, g: sp.Expr) -> bool:
-    return is_zero(sp.sympify(f) - sp.sympify(g))
+    f, g = sp.sympify(f), sp.sympify(g)
+    # Structural equality first: identical expressions are equal even when they
+    # contain a NaN/oo (where f - g would be NaN, not 0) — e.g. a kernel checked
+    # against itself, or two kernels that lower a transcendental identically.
+    if f == g:
+        return True
+    return is_zero(f - g)
 
 
 def counterexample(f: sp.Expr, g: sp.Expr, *, tries: int = 60):
