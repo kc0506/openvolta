@@ -90,12 +90,14 @@ def infer_roles(kernel: Kernel) -> dict[str, str]:
 def auto_config(kernel: Kernel, nthreads: int, *, size: int | None = None,
                 sizes: dict[str, int] | None = None,
                 names: dict[str, str] | None = None,
-                scalars: dict[str, object] | None = None) -> LaunchConfig:
+                scalars: dict[str, object] | None = None,
+                nctas: int = 1) -> LaunchConfig:
     """Build a LaunchConfig for `kernel`.
 
     `size` sets a default element count for every tensor (defaults to nthreads).
     `sizes` / `names` override per parameter, keyed by the PTX param name.
     `scalars` supplies concrete values for non-pointer params, keyed by name.
+    `nctas` is the grid size (blocks in x) to enumerate.
     """
     roles = infer_roles(kernel)
     default_size = size if size is not None else nthreads
@@ -119,4 +121,4 @@ def auto_config(kernel: Kernel, nthreads: int, *, size: int | None = None,
             # Bind it as a scalar None; it is never read by a structured kernel.
             params.append(ParamSpec("scalar", value=None))
 
-    return LaunchConfig(nthreads=nthreads, params=params)
+    return LaunchConfig(nthreads=nthreads, params=params, nctas=nctas)

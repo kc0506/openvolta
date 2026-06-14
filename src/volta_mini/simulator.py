@@ -143,7 +143,12 @@ class GlobalMemory:
         key = (spec.name, idx)
         old = self.store.get(key)
         if old is None:
-            old = sp.Symbol(f"{spec.name}_{idx}", real=True)
+            # A pure output accumulator is conventionally zero-initialized before
+            # a reduction (e.g. out = torch.zeros(...); atomicAdd into it), so its
+            # prior contents are 0. An in/inout buffer instead carries its real
+            # prior value symbolically (which then cancels in ref-vs-candidate).
+            old = (sp.Integer(0) if spec.role == "out"
+                   else sp.Symbol(f"{spec.name}_{idx}", real=True))
         if kind == "add":
             new = old + val
         elif kind == "min":
@@ -268,7 +273,16 @@ class Simulator:
             sr = self._special_reg(thread, tok)
             if sr is not None:
                 return sr
-            raise SimError(f"use of undefined register {tok}")
+            # Undefined register. In correct kernels this is a dead value on a
+            # masked-off lane -- e.g. Triton's cross-warp reduction shuffles and
+            # adds registers that lanes past the warp count never loaded (their
+            # `@%p ld.shared` was predicated off); only active lanes' results are
+            # stored. Lazily bind a per-thread symbol (consistent across re-reads)
+            # so the dead computation proceeds; if such a value were ever live it
+            # would appear in the output as an `undef_*` symbol and be caught.
+            sym = sp.Symbol(f"undef_t{thread.tid}_{tok[1:]}", real=True)
+            thread.regs[tok] = sym
+            return sym
         if tok in self.param_values:  # parameter name (used by ld.param)
             return self.param_values[tok]
         if tok in self.shared_vars:   # shared variable symbol -> base address

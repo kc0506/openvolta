@@ -120,11 +120,11 @@ def _shrink(t, max_dim: int):
 
 
 def build_config(ptx: str, *, nthreads: int | None = None, size: int = 4096,
-                 scalars: dict | None = None) -> LaunchConfig:
-    """One-CTA (blockIdx=0) config for a captured kernel. Pointer params and
-    their roles are inferred; sizes default generously to cover one CTA's tile;
-    scalar params (e.g. numel bounds) default to a large value unless given,
-    so any bounds masks evaluate true for the first tile."""
+                 scalars: dict | None = None, nctas: int = 1) -> LaunchConfig:
+    """Config for a captured kernel over an `nctas`-block grid (default one CTA).
+    Pointer params and their roles are inferred; sizes default generously to
+    cover the tiles touched; scalar params (e.g. numel bounds) default to a large
+    value unless given, so any bounds masks evaluate true for the modeled tiles."""
     ker = parse_ptx(ptx)
     nt = nthreads or ker.req_ntid or 32
     scalars = dict(scalars or {})
@@ -137,7 +137,7 @@ def build_config(ptx: str, *, nthreads: int | None = None, size: int = 4096,
     for p in ker.params:
         if p.name not in roles and p.name not in scalars:
             scalars[p.name] = size
-    return auto_config(ker, nt, size=size, scalars=scalars)
+    return auto_config(ker, nt, size=size, scalars=scalars, nctas=nctas)
 
 
 def tautology(ptx: str, **kw) -> "object":
