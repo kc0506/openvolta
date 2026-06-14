@@ -224,11 +224,16 @@ WARP_SIZE = 32
 
 
 class Simulator:
-    def __init__(self, kernel: Kernel, cfg: LaunchConfig):
+    def __init__(self, kernel: Kernel, cfg: LaunchConfig,
+                 gmem: GlobalMemory | None = None):
         self.kernel = kernel
         self.cfg = cfg
+        # A shared GlobalMemory may be passed in to chain kernel launches (the
+        # output of one launch is the input of the next); its name-keyed bases
+        # then span the whole pipeline so a buffer keeps its address across
+        # kernels. Otherwise each kernel gets its own memory built from its cfg.
         specs = [p.tensor for p in cfg.params if p.kind == "tensor"]
-        self.gmem = GlobalMemory(specs)
+        self.gmem = gmem if gmem is not None else GlobalMemory(specs)
         self.smem = SharedMemory()
         self.param_values = self._bind_params()
         self.shared_vars = self._bind_shared()
@@ -802,6 +807,33 @@ class Simulator:
             # PTX shifts are defined modulo the operand width; clamp the count.
             return x >> min(y, 63)
         raise UnsupportedInstruction(f"bitwise {op}")
+
+
+# ---------------------------------------------------------------------------
+# Multi-launch pipelines: chain kernels through shared global memory.
+# ---------------------------------------------------------------------------
+def run_pipeline(stages: list[tuple[Kernel, LaunchConfig]],
+                 buffers: list[TensorSpec]) -> dict[tuple[str, int], sp.Expr]:
+    """Run a sequence of kernel launches that communicate through global memory.
+
+    `buffers` declares the pipeline's global address space (one TensorSpec per
+    logical buffer, keyed by name) so a buffer keeps the same address in every
+    stage -- this is what lets stage k+1 read what stage k wrote. Mark true
+    inputs and scratch intermediates "in" and the final result(s) "out"/"inout";
+    only out/inout buffers are returned, so an intermediate (even though it is
+    written) stays "in" to keep it out of the compared result. Each stage's cfg
+    refers to these buffers by name (its own per-param roles/sizes are ignored
+    once memory is shared).
+
+    The launch boundary is a full global barrier: stage k completes entirely
+    before stage k+1 begins, so the value store carries over but the cross-block
+    race epoch is reset between stages (a write in stage k+1 to a cell stage k
+    wrote is ordered by the barrier, not a race)."""
+    gmem = GlobalMemory(buffers)
+    for kernel, cfg in stages:
+        Simulator(kernel, cfg, gmem=gmem).run()
+        gmem.writer.clear()      # launch boundary -> fresh grid-race epoch
+    return gmem.output_state()
 
 
 # --- mma.m16n8k16 .f16 fragment layouts (PTX ISA 9.3 §9.7.15.5.8) -----------

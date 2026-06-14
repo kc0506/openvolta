@@ -8,9 +8,11 @@ cell are reported as a grid-level data race.
 """
 import sympy as sp
 
+from volta_mini import decision
 from volta_mini.checker import check
+from volta_mini.ptx_parser import parse_ptx
 from volta_mini.simulator import (GlobalMemory, LaunchConfig, ParamSpec,
-                                   TensorSpec)
+                                   Simulator, TensorSpec, run_pipeline)
 from volta_mini.toolchain import cuda_to_ptx
 
 # 2 blocks x 4 threads = 8 elements reduced into a single output cell.
@@ -83,3 +85,62 @@ def test_atomic_rmw_min_max_are_order_independent():
         v2 = g2.store[("y", 0)]
         assert sp.simplify(v1 - v2) == 0, f"{kind}: {v1} vs {v2}"
         assert v1.func is reducer
+
+
+# --- Tier 3a: multi-launch pipelines ---------------------------------------
+# A two-pass reduction (each block sums its chunk into tmp[block] with a plain
+# store; a second launch reduces tmp into out[0]) must equal the single-launch
+# atomic reduction. The two kernels communicate only through global memory, with
+# the launch boundary acting as the cross-block barrier.
+_PARTIAL = r'''extern "C" __global__ void k(const float* x, float* tmp){
+    int b = blockIdx.x;
+    if (threadIdx.x == 0){
+        float s = 0.f;
+        for (int k=0;k<blockDim.x;k++) s += x[b*blockDim.x + k];
+        tmp[b] = s;                         // disjoint per-block store (no race)
+    }
+}'''
+
+
+def _T(name, role, n):
+    return ParamSpec("tensor", tensor=TensorSpec(name, role, n))
+
+
+def _two_pass(final_src):
+    buffers = [TensorSpec("x", "in", N), TensorSpec("tmp", "in", NB),
+               TensorSpec("out", "out", 1)]
+    stages = [
+        (parse_ptx(cuda_to_ptx(_PARTIAL)),
+         LaunchConfig(NT, [_T("x", "in", N), _T("tmp", "in", NB)], nctas=NB)),
+        (parse_ptx(cuda_to_ptx(final_src)),
+         LaunchConfig(NB, [_T("tmp", "in", NB), _T("out", "out", 1)], nctas=1)),
+    ]
+    return run_pipeline(stages, buffers)
+
+
+def _single_kernel_reduction():
+    g = GlobalMemory([TensorSpec("x", "in", N), TensorSpec("out", "out", 1)])
+    Simulator(parse_ptx(cuda_to_ptx(REF_SUM.replace("y", "out"))),
+              LaunchConfig(NT, [_T("x", "in", N), _T("out", "out", 1)], nctas=NB),
+              gmem=g).run()
+    return g.output_state()
+
+
+def test_two_pass_reduction_equals_single_kernel():
+    final = r'''extern "C" __global__ void k(const float* tmp, float* out){
+        atomicAdd(&out[0], tmp[threadIdx.x]);   // 1 block, NB threads
+    }'''
+    pipe = _two_pass(final)
+    ref = _single_kernel_reduction()
+    assert set(pipe) == set(ref)                 # intermediate tmp excluded
+    assert all(decision.equal(pipe[k], ref[k]) for k in ref), f"{pipe} vs {ref}"
+
+
+def test_two_pass_dropping_a_partial_not_equiv():
+    # finalize only reads tmp[0], dropping block 1's partial -> not equivalent.
+    final = r'''extern "C" __global__ void k(const float* tmp, float* out){
+        if (threadIdx.x == 0) atomicAdd(&out[0], tmp[0]);
+    }'''
+    pipe = _two_pass(final)
+    ref = _single_kernel_reduction()
+    assert not all(decision.equal(pipe[k], ref[k]) for k in ref)
