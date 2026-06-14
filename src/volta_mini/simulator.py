@@ -149,13 +149,21 @@ class SharedMemory:
         return self.data[addr]
 
     def write(self, addr: int, val: sp.Expr, tid: int, line: int = None) -> None:
+        val = sp.sympify(val)
+        # Benign (idempotent) race: another thread already wrote this address the
+        # SAME value since the last barrier. A reduction's final broadcast store
+        # is unpredicated, so every thread writes the identical reduced result;
+        # the memory state is well-defined regardless of order, so this is not a
+        # real race. (Structurally-equal symbolic exprs are equal for all inputs,
+        # so this is sound — we only wave through provably-identical writes.)
+        benign = addr in self.data and _expr_eq(self.data[addr], val)
         w = self.last_writer.get(addr)
-        if w is not None and w[0] != tid:
+        if w is not None and w[0] != tid and not benign:
             raise DataRace(addr, "write", w[0], "write", tid, w[1], line)
         for r_tid, r_line in self.readers.get(addr, ()):
-            if r_tid != tid:
+            if r_tid != tid and not benign:
                 raise DataRace(addr, "read", r_tid, "write", tid, r_line, line)
-        self.data[addr] = sp.sympify(val)
+        self.data[addr] = val
         self.last_writer[addr] = (tid, line)
 
 
@@ -810,6 +818,18 @@ def _is_nan(v) -> bool:
         return True
     try:
         return bool(v != v)  # NaN is the only value not equal to itself
+    except Exception:
+        return False
+
+
+def _expr_eq(a, b) -> bool:
+    """True if two stored values are provably the same expression (structural
+    equality after SymPy canonicalization). Used to wave through benign
+    same-value concurrent writes; conservative (a False never hides a real race)."""
+    if a is b:
+        return True
+    try:
+        return bool(sp.sympify(a) == sp.sympify(b))
     except Exception:
         return False
 
