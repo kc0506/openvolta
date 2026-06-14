@@ -195,9 +195,10 @@ def _cap_new_tensor_dims(max_dim: int):
 
 def build_config(ptx: str, *, nthreads: int | None = None, size: int = 1 << 18,
                  scalar_default: int = 16, scalars: dict | None = None,
-                 launch_args=None) -> LaunchConfig:
-    """One-CTA (blockIdx=0) config for a captured kernel. Pointer params and
-    their roles are inferred; sizes default generously to cover one CTA's tile.
+                 launch_args=None, nctas: int = 1) -> LaunchConfig:
+    """Config for a captured kernel over an `nctas`-block grid (default one CTA).
+    Pointer params and their roles are inferred; sizes default generously to
+    cover the tiles touched.
 
     Scalar params (numel bounds, dims, strides) take their REAL value when we
     captured the kernel's launch via inductor's CachingAutotuner.run — the
@@ -237,7 +238,7 @@ def build_config(ptx: str, *, nthreads: int | None = None, size: int = 1 << 18,
             params.append(ParamSpec("tensor", tensor=TensorSpec(f"arg{i}", role, size)))
         else:
             params.append(ParamSpec("scalar", value=scalars.get(p.name, scalar_default)))
-    return LaunchConfig(nthreads=nt, params=params)
+    return LaunchConfig(nthreads=nt, params=params, nctas=nctas)
 
 
 def tautology(ptx: str, **kw) -> "object":
