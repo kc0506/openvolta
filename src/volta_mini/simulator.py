@@ -30,14 +30,19 @@ class SimError(Exception):
 
 
 class DataRace(SimError):
-    def __init__(self, addr, a_kind, a_tid, b_kind, b_tid, a_line=None, b_line=None):
+    def __init__(self, addr, a_kind, a_tid, b_kind, b_tid, a_line=None, b_line=None,
+                 space="shared"):
         loc = ""
         if a_line is not None and b_line is not None:
             loc = f" (PTX lines {a_line} and {b_line})"
+        unit = "block" if space == "global" else "thread"
+        fix = ("different blocks must write disjoint addresses or combine via "
+               "atomics" if space == "global"
+               else "add a __syncthreads()/barrier between these accesses")
         super().__init__(
-            f"data race on shared address {addr}: thread {a_tid} {a_kind} vs "
-            f"thread {b_tid} {b_kind} with no synchronization between them{loc}. "
-            f"add a __syncthreads()/barrier between these accesses")
+            f"data race on {space} address {addr}: {unit} {a_tid} {a_kind} vs "
+            f"{unit} {b_tid} {b_kind} with no synchronization between them{loc}. "
+            f"{fix}")
         self.addr = addr
         self.lines = (a_line, b_line)
 
@@ -70,6 +75,11 @@ class LaunchConfig:
     nthreads: int                       # threads in the CTA (block dim x)
     params: list[ParamSpec]             # one per kernel param, in order
     shared_bytes: int = 1 << 16
+    nctas: int = 1                      # blocks in the grid (grid dim x)
+
+    @property
+    def total_threads(self) -> int:
+        return self.nthreads * self.nctas
 
 
 # ---------------------------------------------------------------------------
@@ -83,6 +93,10 @@ class GlobalMemory:
         self.regions: list[tuple[int, int, TensorSpec]] = []  # (base, end, spec)
         self.bases: dict[str, int] = {}
         self.store: dict[tuple[str, int], sp.Expr] = {}  # (tensor, idx) -> value
+        # Grid-level race tracking: which block (ctaid) last wrote each cell, and
+        # whether the last write was atomic. A plain write from a different block
+        # to a cell another block already touched is a grid-level data race.
+        self.writer: dict[tuple[str, int], tuple[int, bool]] = {}  # key -> (ctaid, atomic)
         for k, spec in enumerate(specs):
             base = (k + 1) * _TENSOR_STRIDE
             end = base + spec.n_elems * spec.elt_bytes
@@ -108,9 +122,39 @@ class GlobalMemory:
             return sym
         raise SimError(f"read of uninitialized output {spec.name}[{idx}]")
 
-    def store_val(self, addr: int, val: sp.Expr) -> None:
+    def store_val(self, addr: int, val: sp.Expr, ctaid: int = 0,
+                  line: int | None = None) -> None:
         spec, idx = self._locate(addr)
-        self.store[(spec.name, idx)] = sp.sympify(val)
+        key = (spec.name, idx)
+        prev = self.writer.get(key)
+        if prev is not None and prev[0] != ctaid:
+            # a non-atomic write conflicting with another block's prior write
+            raise DataRace(addr, "write", prev[0], "write", ctaid,
+                           b_line=line, space="global")
+        self.store[key] = sp.sympify(val)
+        self.writer[key] = (ctaid, False)
+
+    def atomic_rmw(self, addr: int, val: sp.Expr, kind: str, ctaid: int = 0) -> sp.Expr:
+        """Read-modify-write with a commutative, associative reducer (add/min/max).
+        Over the reals these are order-independent, so the result is the same for
+        any block interleaving -- which is what makes sequential block enumeration
+        sound for cross-CTA reductions. Returns the prior value."""
+        spec, idx = self._locate(addr)
+        key = (spec.name, idx)
+        old = self.store.get(key)
+        if old is None:
+            old = sp.Symbol(f"{spec.name}_{idx}", real=True)
+        if kind == "add":
+            new = old + val
+        elif kind == "min":
+            new = sp.Min(old, val)
+        elif kind == "max":
+            new = sp.Max(old, val)
+        else:
+            raise SimError(f"unhandled atomic reducer {kind!r}")
+        self.store[key] = sp.sympify(new)
+        self.writer[key] = (ctaid, True)
+        return old
 
     def output_state(self) -> dict[tuple[str, int], sp.Expr]:
         return {k: v for k, v in self.store.items()
@@ -169,6 +213,7 @@ SHARED_BASE = 1 << 20  # shared memory occupies a low, distinct address range
 class Thread:
     tid: int
     kernel: Kernel
+    ctaid: int = 0             # block index (grid dim x) this thread belongs to
     regs: dict[str, object] = field(default_factory=dict)
     pc: int = 0
     done: bool = False
@@ -231,8 +276,8 @@ class Simulator:
         table = {
             "%tid.x": thread.tid, "%tid.y": 0, "%tid.z": 0,
             "%ntid.x": nt, "%ntid.y": 1, "%ntid.z": 1,
-            "%ctaid.x": 0, "%ctaid.y": 0, "%ctaid.z": 0,
-            "%nctaid.x": 1, "%nctaid.y": 1, "%nctaid.z": 1,
+            "%ctaid.x": thread.ctaid, "%ctaid.y": 0, "%ctaid.z": 0,
+            "%nctaid.x": self.cfg.nctas, "%nctaid.y": 1, "%nctaid.z": 1,
             "%laneid": thread.tid % 32,
         }
         return table.get(tok)
@@ -254,11 +299,34 @@ class Simulator:
             base = self.shared_vars[base_tok]
         else:
             base = self._rval(thread, base_tok)
-        return int(base) + int(offset)
+        try:
+            return int(base) + int(offset)
+        except TypeError:
+            # `base` is a SymPy expression: an address computed from tensor data
+            # (a gather/scatter like out[idx[i]]). Under structured-CTA all
+            # addresses must be concrete; a data-dependent one is outside the
+            # class. Report it cleanly instead of crashing with a raw TypeError.
+            raise UnsupportedInstruction(
+                f"data-dependent address: {base_tok} holds a symbolic value "
+                f"({base}) — an address derived from tensor data "
+                f"(gather/scatter), outside the structured-CTA class") from None
 
     # -- execution ---------------------------------------------------------
     def run(self) -> dict[tuple[str, int], sp.Expr]:
-        threads = [Thread(tid=i, kernel=self.kernel) for i in range(self.cfg.nthreads)]
+        # Enumerate the grid one CTA at a time. Blocks share global memory but
+        # each gets its own shared memory; cross-CTA effects therefore only flow
+        # through global memory (atomics for reductions, disjoint writes
+        # otherwise). Sequential order is sound because the sanctioned cross-CTA
+        # combine -- atomic add/min/max -- is order-independent over the reals,
+        # and any non-atomic cross-block write conflict is reported as a race.
+        for ctaid in range(self.cfg.nctas):
+            self._run_block(ctaid)
+        return self.gmem.output_state()
+
+    def _run_block(self, ctaid: int) -> None:
+        self.smem = SharedMemory()      # per-CTA shared memory (private to block)
+        threads = [Thread(tid=i, ctaid=ctaid, kernel=self.kernel)
+                   for i in range(self.cfg.nthreads)]
         self._threads = threads
         barrier: set[int] = set()       # tids parked at a full-CTA bar.sync
         rr = 0
@@ -290,7 +358,6 @@ class Simulator:
             raise Deadlock(
                 "threads stuck — a warp collective or barrier can never complete "
                 f"(waiting: {sorted(t.tid for t in nondone)})")
-        return self.gmem.output_state()
 
     # -- warp collectives (shfl / syncwarp / mma) --------------------------
     def _participants(self, threads, warp: int, info: dict) -> list[Thread]:
@@ -415,6 +482,8 @@ class Simulator:
             self._do_load(t, op, a, ins.line)
         elif base == "st":
             self._do_store(t, op, a, ins.line)
+        elif base in ("atom", "red"):
+            self._do_atomic(t, op, a, ins.line)
         elif base == "mov":
             t.regs[a[0]] = self._mov_src(t, a[1])
         elif base == "cvta":
@@ -501,7 +570,45 @@ class Simulator:
             if ".shared" in op:
                 self.smem.write(a_k, val, t.tid, line)
             else:
-                self.gmem.store_val(a_k, val)
+                self.gmem.store_val(a_k, val, t.ctaid, line)
+
+    _ATOMIC_REDUCERS = ("add", "min", "max")
+
+    def _do_atomic(self, t: Thread, op: str, a: list[str], line: int = None):
+        """atom.<space>.<op>.<type>  d, [addr], v   (returns old in d)
+        red.<space>.<op>.<type>      [addr], v       (no destination)
+
+        Only add/min/max are modeled: they are commutative and associative over
+        the reals, so a cross-CTA reduction built from them is independent of the
+        block interleaving -- exactly the property that lets us enumerate blocks
+        sequentially and still be sound. exch/cas/and/or/xor are not."""
+        quals = op.split(".")
+        kind = next((q for q in quals if q in self._ATOMIC_REDUCERS), None)
+        if kind is None:
+            raise UnsupportedInstruction(
+                f"line {line}: atomic '{op}' — only add/min/max are modeled "
+                "(commutative & associative over the reals, hence block-order "
+                "independent); exch/cas/and/or/xor are not")
+        is_red = quals[0] == "red"
+        mem, src = (a[0], a[1]) if is_red else (a[1], a[2])
+        addr = self._mem_addr(t, mem)
+        val = self._coerce(self._rval(t, src), self._is_float(op))
+        if ".shared" in op:
+            old = self.smem.data.get(addr, sp.Integer(0))
+            self.smem.data[addr] = sp.sympify(self._atomic_combine(kind, old, val))
+        else:
+            old = self.gmem.atomic_rmw(addr, val, kind, t.ctaid)
+        if not is_red:
+            t.regs[a[0]] = old
+
+    @staticmethod
+    def _atomic_combine(kind: str, old, val):
+        o = sp.sympify(old)
+        if kind == "add":
+            return o + val
+        if kind == "min":
+            return sp.Min(o, val)
+        return sp.Max(o, val)
 
     def _park_shfl(self, t: Thread, op: str, a: list[str]) -> str:
         # shfl.sync.MODE.b32  d|p, a, b, c, membermask
