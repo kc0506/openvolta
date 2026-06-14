@@ -164,3 +164,35 @@ def reference_ptx(path: str, pick: int = 0) -> str:
             "(e.g. cuBLAS for matmul). Try torch._inductor max-autotune, or "
             "supply the reference as a Triton kernel directly.")
     return kernels[pick][1]
+
+
+def cached_reference_ptx(path: str, *, max_dim: int, max_autotune: bool = False,
+                         pick="largest", cache_dir: str = ".volta_cache") -> str:
+    """Reference PTX for a problem, captured ONCE and persisted to disk.
+
+    The reference (a fixed PyTorch module) never changes across an agent's edit
+    loop, so torch.compile should run only the first time. On a cache hit this
+    function does NOT import torch at all — the hot verify loop is torch-free
+    (read cached PTX + compile candidate + check)."""
+    import hashlib
+    key = hashlib.md5(
+        f"{os.path.abspath(path)}|{max_dim}|{max_autotune}|{pick}".encode()
+    ).hexdigest()[:12]
+    fname = os.path.join(cache_dir, f"{os.path.basename(path)}.{key}.ptx")
+    if os.path.exists(fname):
+        with open(fname) as f:
+            return f.read()
+    model, inputs = load_problem(path, max_dim=max_dim)
+    kernels = capture_inductor_ptx(model, inputs, max_autotune=max_autotune)
+    if not kernels:
+        raise RuntimeError("no Triton kernel captured (cuBLAS path?); try max_autotune=True")
+    if pick == "largest":
+        ptx = max(kernels, key=lambda kp: len(kp[1].splitlines()))[1]
+    elif isinstance(pick, str):
+        ptx = next((p for n, p in kernels if pick in n), kernels[0][1])
+    else:
+        ptx = kernels[pick][1]
+    os.makedirs(cache_dir, exist_ok=True)
+    with open(fname, "w") as f:
+        f.write(ptx)
+    return ptx

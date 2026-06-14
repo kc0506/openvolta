@@ -445,6 +445,13 @@ class Simulator:
                 t.regs[a[0]] = sp.Piecewise((sp.sympify(tv), cond), (sp.sympify(fv), True))
         elif base in ("and", "or", "xor", "not", "shl", "shr"):
             t.regs[a[0]] = self._do_bitwise(t, op, a)
+        elif base == "bfi":   # bit-field insert: d = b with len bits of a at pos
+            ins_val = int(self._rval(t, a[1]))
+            base_val = int(self._rval(t, a[2]))
+            pos = int(self._rval(t, a[3]))
+            length = int(self._rval(t, a[4]))
+            mask = ((1 << length) - 1) << pos
+            t.regs[a[0]] = (base_val & ~mask) | ((ins_val << pos) & mask)
         elif base == "bfe":   # bit-field extract
             val = int(self._rval(t, a[1]))
             pos = int(self._rval(t, a[2]))

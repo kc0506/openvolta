@@ -6,3 +6,4 @@ ptx/*.ptx
 references/*.html
 kernels/**/__pycache__/
 *.egg-info/
+.volta_cache/
