@@ -34,7 +34,7 @@ class DataRace(SimError):
                  space="shared"):
         loc = ""
         if a_line is not None and b_line is not None:
-            loc = f" (PTX lines {a_line} and {b_line})"
+            loc = f" (at {a_line} and {b_line})"
         unit = "block" if space == "global" else "thread"
         fix = ("different blocks must write disjoint addresses or combine via "
                "atomics" if space == "global"
@@ -548,7 +548,7 @@ class Simulator:
             src = self._mem_addr(t, a[1])
             nbytes = int(self._rval(t, a[2])) if len(a) > 2 else 4
             for off in range(0, max(nbytes, 4), 4):
-                self.smem.write(dst + off, self.gmem.load(src + off), t.tid, ins.line)
+                self.smem.write(dst + off, self.gmem.load(src + off), t.tid, _loc(ins))
             t.pc += 1
             return "continue"
         if base == "shfl":                          # shfl.sync.MODE.b32 d|p, a, b, c, mask
@@ -558,11 +558,11 @@ class Simulator:
 
         # data movement
         if base == "ld":
-            self._do_load(t, op, a, ins.line)
+            self._do_load(t, op, a, _loc(ins))
         elif base == "st":
-            self._do_store(t, op, a, ins.line)
+            self._do_store(t, op, a, _loc(ins))
         elif base in ("atom", "red"):
-            self._do_atomic(t, op, a, ins.line)
+            self._do_atomic(t, op, a, _loc(ins))
         elif base == "mov":
             t.regs[a[0]] = self._mov_src(t, a[1])
         elif base == "cvta":
@@ -1026,6 +1026,13 @@ def _is_nan(v) -> bool:
         return bool(v != v)  # NaN is the only value not equal to itself
     except Exception:
         return False
+
+
+def _loc(ins) -> str:
+    """A human location for `ins`: the source file:line recovered from PTX debug
+    info (.loc/.file) when present, else the raw PTX line. Used in race reports so
+    a hazard points at the CUDA/Triton source, not just the PTX offset."""
+    return ins.loc or f"PTX:{ins.line}"
 
 
 def _expr_eq(a, b) -> bool:

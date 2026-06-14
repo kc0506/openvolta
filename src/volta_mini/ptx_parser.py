@@ -10,6 +10,7 @@ parser guessing.
 """
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 
@@ -30,7 +31,8 @@ class Instr:
     pred: str | None        # predicate guard like "%p1" or "!%p1", or None
     opcode: str             # full dotted opcode, e.g. "ld.global.f32"
     operands: list[str]     # raw operand strings, in source order
-    line: int               # source line number (for diagnostics)
+    line: int               # PTX line number (for diagnostics)
+    loc: str | None = None  # source location "file:line" from .loc/.file, if any
 
     @property
     def base(self) -> str:
@@ -118,6 +120,14 @@ def parse_ptx(text: str) -> Kernel:
     shared: dict[str, int] = {}
     req_ntid: int | None = None
 
+    # Debug info: ".file <idx> "path"" + ".loc <idx> <line> <col>" let us map
+    # each instruction back to its source line. nvcc emits these with -lineinfo;
+    # Triton emits them by default (pointing at its generated .py).
+    files: dict[int, str] = {}
+    for fm in re.finditer(r'\.file\s+(\d+)\s+"([^"]*)"', text):
+        files[int(fm.group(1))] = os.path.basename(fm.group(2))
+    current_loc: str | None = None
+
     # Statements are ';'-terminated; labels end with ':'.
     # Tokenize line by line, but handle multiple statements per line.
     lineno = text[:after_params].count("\n") + 1
@@ -150,11 +160,18 @@ def parse_ptx(text: str) -> Kernel:
             if stmt.startswith(".shared") or stmt.startswith(".extern .shared"):
                 _parse_shared_decl(stmt, shared)
                 continue
-            if stmt.startswith((".local", ".param", ".loc", ".pragma",
+            if stmt.startswith(".loc"):
+                # ".loc <file_idx> <line> <col>" — remember it for the next instrs
+                m = re.match(r"\.loc\s+(\d+)\s+(\d+)", stmt)
+                if m:
+                    fname = files.get(int(m.group(1)))
+                    current_loc = f"{fname}:{m.group(2)}" if fname else f":{m.group(2)}"
+                continue
+            if stmt.startswith((".local", ".param", ".pragma",
                                 ".maxntid", ".reqntid", ".minnctapersm")):
                 # declarations / directives we ignore at parse time
                 continue
-            instr = _parse_instr(stmt, lineno)
+            instr = _parse_instr(stmt, lineno, current_loc)
             if instr is not None:
                 instrs.append(instr)
 
@@ -195,7 +212,7 @@ def _parse_reg_decl(stmt: str, regs: dict[str, str]) -> None:
         regs[f"%{m.group(2)}"] = m.group(1)
 
 
-def _parse_instr(stmt: str, lineno: int) -> Instr | None:
+def _parse_instr(stmt: str, lineno: int, loc: str | None = None) -> Instr | None:
     pred = None
     if stmt.startswith("@"):
         m = re.match(r"@(!?%\w+)\s+(.*)", stmt, re.S)
@@ -207,7 +224,7 @@ def _parse_instr(stmt: str, lineno: int) -> Instr | None:
     opcode = parts[0]
     operand_str = parts[1] if len(parts) > 1 else ""
     operands = _split_operands(operand_str)
-    return Instr(pred=pred, opcode=opcode, operands=operands, line=lineno)
+    return Instr(pred=pred, opcode=opcode, operands=operands, line=lineno, loc=loc)
 
 
 def _split_operands(s: str) -> list[str]:

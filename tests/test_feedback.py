@@ -46,9 +46,10 @@ def test_softmax_bug_reports_witness_input():
     assert "counterexample input" in res.detail
 
 
-def test_data_race_reports_ptx_lines_and_fix():
+def test_data_race_reports_source_lines_and_fix():
     res = check(cuda_to_ptx(_RED_TREE), cuda_to_ptx(_RED_RACY), _red_cfg())
     assert not res
     assert "data race" in res.detail.lower() or "data race" in res.reason.lower()
     msg = res.detail + res.reason
-    assert "PTX lines" in msg and "barrier" in msg
+    # -lineinfo lets us point at the CUDA source line (k.cu:<n>), not the PTX offset.
+    assert "k.cu:" in msg and "barrier" in msg

@@ -18,7 +18,9 @@ def cuda_to_ptx(src: str, arch: str = "sm_89", opt: str = "-O0") -> str:
         out = os.path.join(d, "k.ptx")
         with open(cu, "w") as f:
             f.write(src)
-        cmd = ["nvcc", "-ptx", f"-arch={arch}", opt, cu, "-o", out]
+        # -lineinfo embeds .loc/.file debug directives so the checker can map a
+        # PTX instruction back to its CUDA source line (e.g. in race reports).
+        cmd = ["nvcc", "-ptx", "-lineinfo", f"-arch={arch}", opt, cu, "-o", out]
         proc = subprocess.run(cmd, capture_output=True, text=True)
         if proc.returncode != 0:
             raise RuntimeError(f"nvcc failed:\n{proc.stderr}")
