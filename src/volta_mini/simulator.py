@@ -93,10 +93,13 @@ class GlobalMemory:
         self.regions: list[tuple[int, int, TensorSpec]] = []  # (base, end, spec)
         self.bases: dict[str, int] = {}
         self.store: dict[tuple[str, int], sp.Expr] = {}  # (tensor, idx) -> value
-        # Grid-level race tracking: which block (ctaid) last wrote each cell, and
-        # whether the last write was atomic. A plain write from a different block
-        # to a cell another block already touched is a grid-level data race.
+        # Grid-level race tracking within one launch (no ordering between blocks,
+        # the launch boundary is the only barrier). `writer` is the block that
+        # last non-atomically wrote each cell; `readers` are the blocks that
+        # non-atomically read it. A cross-block write-write, write-read (RAW) or
+        # read-write (WAR) on the same cell -- without atomics -- is a data race.
         self.writer: dict[tuple[str, int], tuple[int, bool]] = {}  # key -> (ctaid, atomic)
+        self.readers: dict[tuple[str, int], dict[int, int | None]] = {}  # key -> {ctaid: line}
         for k, spec in enumerate(specs):
             base = (k + 1) * _TENSOR_STRIDE
             end = base + spec.n_elems * spec.elt_bytes
@@ -112,9 +115,22 @@ class GlobalMemory:
                 return spec, off // spec.elt_bytes
         raise SimError(f"out-of-bounds global access at address {addr}")
 
-    def load(self, addr: int) -> sp.Expr:
+    def launch_barrier(self) -> None:
+        """Reset the grid race epoch at a launch boundary: kernel k+1 is ordered
+        after kernel k by the host, so accesses across that boundary don't race."""
+        self.writer.clear()
+        self.readers.clear()
+
+    def load(self, addr: int, ctaid: int = 0, line: int | None = None) -> sp.Expr:
         spec, idx = self._locate(addr)
         key = (spec.name, idx)
+        # RAW: reading a cell a *different* block wrote this launch (no grid sync
+        # orders them, so on hardware this read may or may not see that write).
+        w = self.writer.get(key)
+        if w is not None and w[0] != ctaid:
+            raise DataRace(addr, "write", w[0], "read", ctaid, b_line=line,
+                           space="global")
+        self.readers.setdefault(key, {})[ctaid] = line
         if key in self.store:
             return self.store[key]
         if spec.role in ("in", "inout"):
@@ -131,6 +147,11 @@ class GlobalMemory:
             # a non-atomic write conflicting with another block's prior write
             raise DataRace(addr, "write", prev[0], "write", ctaid,
                            b_line=line, space="global")
+        # WAR: overwriting a cell a different block read this launch
+        for r_ctaid, r_line in self.readers.get(key, {}).items():
+            if r_ctaid != ctaid:
+                raise DataRace(addr, "read", r_ctaid, "write", ctaid,
+                               a_line=r_line, b_line=line, space="global")
         self.store[key] = sp.sympify(val)
         self.writer[key] = (ctaid, False)
 
@@ -576,7 +597,7 @@ class Simulator:
             if ".shared" in op:
                 t.regs[reg] = self.smem.read(a_k, t.tid, line)
             else:  # global / generic
-                t.regs[reg] = self.gmem.load(a_k)
+                t.regs[reg] = self.gmem.load(a_k, t.ctaid, line)
 
     def _do_store(self, t: Thread, op: str, a: list[str], line: int = None):
         mem, src = a[0], a[1]
@@ -846,7 +867,7 @@ def run_pipeline(stages: list[tuple[Kernel, LaunchConfig]],
     gmem = GlobalMemory(buffers)
     for kernel, cfg in stages:
         Simulator(kernel, cfg, gmem=gmem).run()
-        gmem.writer.clear()      # launch boundary -> fresh grid-race epoch
+        gmem.launch_barrier()    # launch boundary -> fresh grid-race epoch
     return gmem.output_state()
 
 

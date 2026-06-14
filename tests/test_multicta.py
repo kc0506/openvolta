@@ -144,3 +144,33 @@ def test_two_pass_dropping_a_partial_not_equiv():
     pipe = _two_pass(final)
     ref = _single_kernel_reduction()
     assert not all(decision.equal(pipe[k], ref[k]) for k in ref)
+
+
+# --- cross-block RAW / WAR hazards (sequential enumeration must not hide them) ---
+# These read/write the same global cell from different blocks with no atomics and
+# no grid barrier -- order-dependent on hardware, so they must be reported, not
+# silently resolved to one interleaving's value.
+def test_cross_block_read_after_write_is_a_race():
+    # block 1 reads a cell block 0 wrote (plain) -> RAW.
+    k = r'''extern "C" __global__ void k(const float* a, float* g, float* y){
+        int b = blockIdx.x;
+        if (b == 0) g[0] = a[0];
+        if (b == 1) y[0] = g[0] + a[1];
+    }'''
+    cfg = LaunchConfig(1, [_T("a", "in", 4), _T("g", "inout", 1), _T("y", "out", 1)], nctas=2)
+    res = check(cuda_to_ptx(k), cuda_to_ptx(k), cfg)
+    assert not bool(res), str(res)
+    assert "global address" in res.detail
+
+
+def test_cross_block_write_after_read_is_a_race():
+    # block 1 overwrites a cell block 0 read (plain) -> WAR.
+    k = r'''extern "C" __global__ void k(const float* a, float* g, float* y){
+        int b = blockIdx.x;
+        if (b == 0) y[0] = g[0];
+        if (b == 1) g[0] = a[0];
+    }'''
+    cfg = LaunchConfig(1, [_T("a", "in", 4), _T("g", "inout", 1), _T("y", "out", 1)], nctas=2)
+    res = check(cuda_to_ptx(k), cuda_to_ptx(k), cfg)
+    assert not bool(res), str(res)
+    assert "global address" in res.detail
