@@ -363,11 +363,13 @@ class Simulator:
             neg = ins.pred.startswith("!")
             pname = ins.pred[1:] if neg else ins.pred
             raw = t.regs.get(pname, False)
-            if not isinstance(raw, bool):
+            try:
+                concrete = bool(raw)        # bool/int/sympy-Integer are decidable
+            except TypeError:               # a symbolic relational is not
                 raise UnsupportedInstruction(
                     f"line {ins.line}: data-dependent branch on symbolic predicate "
-                    f"{pname} ({raw}) — outside the structured-CTA class")
-            pval = (not raw) if neg else raw
+                    f"{pname} ({raw}) — outside the structured-CTA class") from None
+            pval = (not concrete) if neg else concrete
             if not pval:
                 t.pc += 1
                 return "continue"

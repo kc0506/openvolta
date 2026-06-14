@@ -54,7 +54,10 @@ def infer_roles(kernel: Kernel) -> dict[str, str]:
                 taint[a[0]] = taint[src]
             continue
 
-        if base in ("add", "sub") and len(a) >= 3:
+        # Address arithmetic: a pointer flows through base+offset, but also
+        # through fused forms like `mad.wide.u32 d, off, stride, base`. Propagate
+        # taint from whichever source carries the base pointer.
+        if base in ("add", "sub", "mad", "mul", "fma", "or", "and") and len(a) >= 3:
             for s in a[1:]:
                 if s.strip() in taint:
                     taint[a[0]] = taint[s.strip()]
