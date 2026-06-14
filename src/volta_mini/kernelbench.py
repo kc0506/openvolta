@@ -25,9 +25,12 @@ from .simulator import LaunchConfig, ParamSpec, TensorSpec
 
 
 # --- capture PTX from torch.compile / inductor ------------------------------
-def capture_inductor_ptx(model, inputs):
+def capture_inductor_ptx(model, inputs, max_autotune: bool = False):
     """Run `model` under torch.compile on GPU and return [(name, ptx)] for every
-    Triton kernel inductor generates (by monkeypatching triton.compile)."""
+    Triton kernel inductor generates (by monkeypatching triton.compile).
+
+    `max_autotune=True` forces inductor to emit a Triton GEMM template instead of
+    calling cuBLAS — needed to get PTX for matmul references."""
     import torch
     import triton
 
@@ -64,6 +67,12 @@ def capture_inductor_ptx(model, inputs):
     try:
         torch._inductor.config.compile_threads = 1
         torch._inductor.config.force_disable_caches = True
+        if max_autotune:
+            # force a Triton GEMM template (otherwise matmul calls cuBLAS and
+            # emits no Triton kernel for us to capture).
+            torch._inductor.config.max_autotune = True
+            torch._inductor.config.max_autotune_gemm = True
+            torch._inductor.config.max_autotune_gemm_backends = "TRITON"
         cmodel = torch.compile(model.cuda())
         gpu_inputs = [x.cuda() if hasattr(x, "cuda") else x for x in inputs]
         try:

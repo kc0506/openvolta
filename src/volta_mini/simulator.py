@@ -658,10 +658,22 @@ class Simulator:
 
     def _do_bitwise(self, t: Thread, op: str, a: list[str]):
         base = op.split(".")[0]
+
+        def as_int(tok):
+            v = self._rval(t, tok)
+            try:
+                return int(v)
+            except TypeError:
+                raise UnsupportedInstruction(
+                    f"{op}: bitwise op on a symbolic floating-point value — this is "
+                    f"bit-level float manipulation (e.g. the exp2 exponent trick "
+                    f"'2^k via shl 23'), which the real-number model cannot "
+                    f"represent. Use a clean ex2/__expf-based kernel.") from None
+
         if base == "not":
-            return ~int(self._rval(t, a[1]))
-        x = int(self._rval(t, a[1]))
-        y = int(self._rval(t, a[2]))
+            return ~as_int(a[1])
+        x = as_int(a[1])
+        y = as_int(a[2])
         if base == "and":
             return x & y
         if base == "or":
