@@ -194,6 +194,7 @@ class GlobalMemory:
 class SharedMemory:
     def __init__(self):
         self.data: dict[int, sp.Expr] = {}
+        self.width: dict[int, int] = {}   # write start addr -> byte width
         # since last sync that thread saw: who wrote / read each address, with
         # the PTX line of that access, e.g. last_writer[addr] = (tid, line)
         self.last_writer: dict[int, tuple[int, int]] = {}
@@ -203,22 +204,39 @@ class SharedMemory:
         self.last_writer.clear()
         self.readers.clear()
 
+    def _containing(self, addr: int) -> int | None:
+        """Start address of the stored value whose byte span contains `addr`, or
+        None. Resolves a narrow read landing *inside* a wider stored value — e.g.
+        a bf16 (b16) read at the high half of an f32 (b32) word. Inductor's
+        tensor-core reductions store f32 partials, then ldmatrix.b16 reads them as
+        bf16 (= the top 16 bits of the f32); under our real-number abstraction
+        bf16(x) ≈ x, so the sub-word read returns the same real value."""
+        for s, w in self.width.items():
+            if s < addr < s + w:
+                return s
+        return None
+
     def read_raw(self, addr: int) -> sp.Expr:
         """Read without race tracking (used by ldmatrix's internal gathers)."""
-        if addr not in self.data:
-            raise SimError(f"read of uninitialized shared address {addr}")
-        return self.data[addr]
+        if addr in self.data:
+            return self.data[addr]
+        s = self._containing(addr)
+        if s is not None:
+            return self.data[s]
+        raise SimError(f"read of uninitialized shared address {addr}")
 
     def read(self, addr: int, tid: int, line: int = None) -> sp.Expr:
-        w = self.last_writer.get(addr)
+        key = addr if addr in self.data else (self._containing(addr) or addr)
+        w = self.last_writer.get(key)
         if w is not None and w[0] != tid:
-            raise DataRace(addr, "write", w[0], "read", tid, w[1], line)
-        self.readers.setdefault(addr, set()).add((tid, line))
-        if addr not in self.data:
+            raise DataRace(key, "write", w[0], "read", tid, w[1], line)
+        self.readers.setdefault(key, set()).add((tid, line))
+        if key not in self.data:
             raise SimError(f"read of uninitialized shared address {addr}")
-        return self.data[addr]
+        return self.data[key]
 
-    def write(self, addr: int, val: sp.Expr, tid: int, line: int = None) -> None:
+    def write(self, addr: int, val: sp.Expr, tid: int, line: int = None,
+              width: int = 4) -> None:
         val = sp.sympify(val)
         # Benign (idempotent) race: another thread already wrote this address the
         # SAME value since the last barrier. A reduction's final broadcast store
@@ -234,6 +252,7 @@ class SharedMemory:
             if r_tid != tid and not benign:
                 raise DataRace(addr, "read", r_tid, "write", tid, r_line, line)
         self.data[addr] = val
+        self.width[addr] = width
         self.last_writer[addr] = (tid, line)
 
 
@@ -628,7 +647,7 @@ class Simulator:
             a_k = addr + k * esz
             val = self._rval(t, reg)
             if ".shared" in op:
-                self.smem.write(a_k, val, t.tid, line)
+                self.smem.write(a_k, val, t.tid, line, width=esz)
             else:
                 self.gmem.store_val(a_k, val, t.ctaid, line)
 
@@ -758,7 +777,20 @@ class Simulator:
     def _do_arith(self, t: Thread, op: str, a: list[str]):
         base = op.split(".")[0]
         flt = self._is_float(op)
-        vals = [self._coerce(self._rval(t, x), flt) for x in a[1:]]
+        raw = [self._rval(t, x) for x in a[1:]]
+        # Fragment-aware: ldmatrix loads a register as a 2-tuple of f16 halves. A
+        # scalar op on a fragment (e.g. inductor scaling a loaded tile by 1/N
+        # before a tensor-core mean reduction) distributes over both halves and
+        # stays a fragment, so a later mma/store still sees a pair.
+        if any(isinstance(v, tuple) for v in raw):
+            return tuple(
+                self._arith_scalar(base, op, flt,
+                                   [self._coerce(v[h] if isinstance(v, tuple) else v, flt)
+                                    for v in raw])
+                for h in range(2))
+        return self._arith_scalar(base, op, flt, [self._coerce(v, flt) for v in raw])
+
+    def _arith_scalar(self, base: str, op: str, flt: bool, vals: list):
         if base == "add":
             return vals[0] + vals[1]
         if base == "sub":
