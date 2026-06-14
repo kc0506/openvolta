@@ -34,7 +34,8 @@ def capture_inductor_ptx(model, inputs, max_autotune: bool = False):
     import torch
     import triton
 
-    captured: list[tuple[str, str]] = []
+    captured: list[tuple[str, str, object]] = []
+    launch_args: dict[str, tuple] = {}
     orig = triton.compile
 
     def capturing(*args, **kwargs):
@@ -43,10 +44,33 @@ def capture_inductor_ptx(model, inputs, max_autotune: bool = False):
             ptx = res.asm.get("ptx")
             name = getattr(getattr(res, "metadata", None), "name", "kernel")
             if ptx:
-                captured.append((name, ptx))
+                captured.append((name, ptx, None))
         except Exception:
             pass
         return res
+
+    # The real launch path is inductor's CachingAutotuner.run — it invokes the
+    # kernel with concrete positional args (pointers + scalar numel/dims), which
+    # we record by kernel name. (Wrapping CompiledKernel.run misses it: inductor
+    # uses a static launcher.)
+    autotuner_patch = None
+    try:
+        from torch._inductor.runtime import triton_heuristics as _TH
+        _orig_at_run = _TH.CachingAutotuner.run
+
+        def _at_run(self, *a, **k):
+            try:
+                nm = (self.inductor_meta or {}).get("kernel_name")
+                if nm and nm not in launch_args:
+                    launch_args[nm] = a
+            except Exception:
+                pass
+            return _orig_at_run(self, *a, **k)
+
+        _TH.CachingAutotuner.run = _at_run
+        autotuner_patch = (_TH.CachingAutotuner, "run", _orig_at_run)
+    except Exception:
+        pass
 
     # Patch every place inductor might reach triton.compile from.
     patched = []
@@ -88,7 +112,9 @@ def capture_inductor_ptx(model, inputs, max_autotune: bool = False):
     finally:
         for m, attr, val in patched:
             setattr(m, attr, val)
-    return captured
+        if autotuner_patch:
+            setattr(autotuner_patch[0], autotuner_patch[1], autotuner_patch[2])
+    return [(n, p, launch_args.get(n)) for (n, p, _) in captured]
 
 
 # --- load a KernelBench problem --------------------------------------------
@@ -167,25 +193,51 @@ def _cap_new_tensor_dims(max_dim: int):
         torch.full = orig_full
 
 
-def build_config(ptx: str, *, nthreads: int | None = None, size: int = 4096,
-                 scalars: dict | None = None) -> LaunchConfig:
+def build_config(ptx: str, *, nthreads: int | None = None, size: int = 1 << 18,
+                 scalar_default: int = 16, scalars: dict | None = None,
+                 launch_args=None) -> LaunchConfig:
     """One-CTA (blockIdx=0) config for a captured kernel. Pointer params and
-    their roles are inferred; sizes default generously to cover one CTA's tile;
-    scalar params (e.g. numel bounds) default to a large value unless given,
-    so any bounds masks evaluate true for the first tile."""
+    their roles are inferred; sizes default generously to cover one CTA's tile.
+
+    Scalar params (numel bounds, dims, strides) take their REAL value when we
+    captured the kernel's launch via inductor's CachingAutotuner.run — the
+    positional `launch_args` align 1:1 with the kernel signature (and thus with
+    `ker.params`), so every int-valued positional arg is the exact scalar the
+    kernel ran with. This is what makes pooling/conv addressing land in range
+    (their masks/strides depend on the concrete numel). Without launch args a
+    scalar defaults to `scalar_default` (or an explicit `scalars` override)."""
     ker = parse_ptx(ptx)
     nt = nthreads or ker.req_ntid or 32
     scalars = dict(scalars or {})
-    # default any unbound scalar param to `size`: big enough that bounds masks
-    # (tid < numel) pass for the first tile, small enough that a scalar used as
-    # a stride/offset stays inside the modeled tensors. For exact behavior pass
-    # the real launch values via `scalars`.
     from .infer import infer_roles
     roles = infer_roles(ker)
-    for p in ker.params:
-        if p.name not in roles and p.name not in scalars:
-            scalars[p.name] = size
-    return auto_config(ker, nt, size=size, scalars=scalars)
+    # Fold captured launch args into the scalar map: position i of launch_args
+    # corresponds to ker.params[i]; record every int-valued one (skip tensors /
+    # pointers, which carry no symbolic scalar). Explicit `scalars` win.
+    if launch_args:
+        for p, a in zip(ker.params, launch_args):
+            if p.name in scalars or p.name in roles:
+                continue
+            if isinstance(a, bool):
+                continue
+            if isinstance(a, int):
+                scalars[p.name] = a
+    # A param is a pointer if it is declared ".ptr" in PTX (authoritative) OR if
+    # taint saw its address loaded/stored. Taint additionally classifies in/out;
+    # a ".ptr" param taint never touched (e.g. an indices output of
+    # max_pool2d_with_indices, or a reshaped view buffer) defaults to "in" — a
+    # safe read-only assumption that still gives it a valid base address instead
+    # of being mistaken for a small scalar (which corrupts addressing -> OOB).
+    params: list[ParamSpec] = []
+    for i, p in enumerate(ker.params):
+        role = roles.get(p.name)
+        if role is None and p.is_ptr:
+            role = "in"
+        if role is not None:
+            params.append(ParamSpec("tensor", tensor=TensorSpec(f"arg{i}", role, size)))
+        else:
+            params.append(ParamSpec("scalar", value=scalars.get(p.name, scalar_default)))
+    return LaunchConfig(nthreads=nt, params=params)
 
 
 def tautology(ptx: str, **kw) -> "object":
@@ -193,7 +245,7 @@ def tautology(ptx: str, **kw) -> "object":
     return check(ptx, ptx, build_config(ptx, **kw))
 
 
-def check_against(ref_ptx: str, cand_ptx: str, *, size: int = 4096,
+def check_against(ref_ptx: str, cand_ptx: str, *, size: int = 1 << 18,
                   ref_scalars=None, cand_scalars=None) -> "object":
     """Check a captured reference kernel against a candidate kernel; each runs
     under its own one-CTA config and they are compared on common output elements."""

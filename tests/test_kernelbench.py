@@ -33,7 +33,7 @@ def matmul_ref():
     model, inputs = load_problem(os.path.join(L1, "1_Square_matrix_multiplication_.py"),
                                  max_dim=16)
     ks = capture_inductor_ptx(model, inputs, max_autotune=True)
-    return ([p for n, p in ks if "tem_fused" in n] or [ks[0][1]])[0]
+    return ([p for n, p, _ in ks if "tem_fused" in n] or [ks[0][1]])[0]
 
 
 def _triton_relu(N):

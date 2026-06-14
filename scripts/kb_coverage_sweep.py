@@ -31,9 +31,9 @@ def sweep_one(n, max_dim=16):
         except Exception: signal.alarm(0); ks=None
         if ks: break
     if not ks: return "NO_KERNEL", name
-    ptx=max(ks,key=lambda kp:len(kp[1].splitlines()))[1]
+    name_, ptx, largs = max(ks,key=lambda kp:len(kp[1].splitlines()))
     try:
-        signal.alarm(40); res=tautology(ptx, size=4096); signal.alarm(0)
+        signal.alarm(40); res=tautology(ptx, launch_args=largs); signal.alarm(0)
         cat, det = categorize(res); return cat, f"{name} {det}".strip()
     except TO: signal.alarm(0); return "TIMEOUT", name
     except Exception as e: signal.alarm(0); return "EXC", f"{name}: {type(e).__name__}"

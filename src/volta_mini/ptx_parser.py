@@ -22,6 +22,7 @@ class PtxParseError(Exception):
 class Param:
     name: str
     ptype: str  # e.g. "u64", "f32"
+    is_ptr: bool = False  # declared ".ptr" (a global pointer), e.g. ".param .u64 .ptr .global"
 
 
 @dataclass
@@ -93,9 +94,10 @@ def _parse_params(param_blob: str) -> list[Param]:
         for t in toks:
             if t.startswith(".") and re.fullmatch(r"\.[subf]\d+", t):
                 ptype = t[1:]
+        is_ptr = ".ptr" in toks
         name = toks[-1]
         name = re.sub(r"\[.*\]$", "", name)
-        params.append(Param(name=name, ptype=ptype))
+        params.append(Param(name=name, ptype=ptype, is_ptr=is_ptr))
     return params
 
 

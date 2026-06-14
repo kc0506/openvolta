@@ -405,6 +405,18 @@ class Simulator:
                 return "collective"
             t.pc += 1                               # full-CTA bar.sync
             return "barrier"
+        if base == "cp":                            # cp.async.* (async global->shared copy)
+            if "commit" in op or "wait" in op:
+                t.pc += 1                           # ordering handled by bar.sync
+                return "continue"
+            # cp.async.cg.shared.global [shared], [global], size
+            dst = self._mem_addr(t, a[0])
+            src = self._mem_addr(t, a[1])
+            nbytes = int(self._rval(t, a[2])) if len(a) > 2 else 4
+            for off in range(0, max(nbytes, 4), 4):
+                self.smem.write(dst + off, self.gmem.load(src + off), t.tid, ins.line)
+            t.pc += 1
+            return "continue"
         if base == "shfl":                          # shfl.sync.MODE.b32 d|p, a, b, c, mask
             return self._park_shfl(t, op, a)
         if base in ("mma", "ldmatrix"):
@@ -598,9 +610,22 @@ class Simulator:
             return vals[0] - vals[1]
         if base == "mul":
             r = vals[0] * vals[1]
-            if not flt and ".wide" not in op:
-                r = int(r)
-            return r
+            if flt or ".wide" in op:
+                return r
+            # Integer multiply: PTX requires .lo / .hi / .wide. .wide keeps the
+            # full 2N-bit product (above); .hi keeps the HIGH N bits (used by the
+            # magic-number division idiom, e.g. x/3 via mul.hi.s32 x,0x55555556);
+            # .lo (the default) keeps the low N bits. Treating .hi as the full
+            # product makes any divide-by-constant explode into a huge address.
+            r = int(r)
+            width = 64 if (".s64" in op or ".u64" in op) else 32
+            if ".hi" in op:
+                return r >> width  # signed product -> arithmetic shift
+            m = (1 << width) - 1
+            lo = r & m
+            if ".u" not in op and lo >= (1 << (width - 1)):
+                lo -= 1 << width   # low N bits, sign-extended for signed types
+            return lo
         if base in ("fma", "mad"):
             return vals[0] * vals[1] + vals[2]
         if base == "div":
