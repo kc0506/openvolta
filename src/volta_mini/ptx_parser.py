@@ -34,10 +34,13 @@ class Instr:
     line: int               # PTX line number (for diagnostics)
     loc: str | None = None  # source location "file:line" from .loc/.file, if any
 
-    @property
-    def base(self) -> str:
-        """Opcode with qualifiers stripped, e.g. 'ld' for 'ld.global.f32'."""
-        return self.opcode.split(".")[0]
+    def __post_init__(self):
+        # Precompute opcode-derived facts once: an instruction is executed many
+        # times (loops, all threads), so re-splitting the opcode string per
+        # execution dominated the interpreter loop.
+        self.base = self.opcode.split(".", 1)[0]   # 'ld' for 'ld.global.f32'
+        self.is_float = (".f32" in self.opcode or ".f64" in self.opcode
+                         or ".f16" in self.opcode)
 
 
 @dataclass

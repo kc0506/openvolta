@@ -1,7 +1,8 @@
 import sys, os, glob, signal, time
 from collections import Counter
 from volta_mini.kernelbench import load_problem, capture_inductor_ptx, tautology
-L1="/tmp2/b10401006/pdp/KernelBench/KernelBench/level1"
+LEVEL=os.environ.get("KB_LEVEL","1")
+L1=f"/tmp2/b10401006/pdp/KernelBench/KernelBench/level{LEVEL}"
 class TO(Exception): pass
 signal.signal(signal.SIGALRM, lambda s,f:(_ for _ in ()).throw(TO()))
 
@@ -11,8 +12,8 @@ signal.signal(signal.SIGALRM, lambda s,f:(_ for _ in ()).throw(TO()))
 # bookkeeping (ldmatrix/mma resolved in Python, thousands of times) dominates;
 # this is not a symbolic-construction cost, so SymEngine does not help it. We skip
 # these and record the known verdict instead of recomputing it.
-SKIP = {n: ("TIMEOUT", "implicit-GEMM conv: per-instruction mma/ldmatrix cost")
-        for n in (50, 54, 59, 60, 63, 66, 83)}
+SKIP = ({n: ("TIMEOUT", "implicit-GEMM conv: per-instruction mma/ldmatrix cost")
+         for n in (50, 54, 59, 60, 63, 66, 83)} if LEVEL == "1" else {})
 
 def find(n):
     g=glob.glob(f"{L1}/{n}_*.py"); return g[0] if g else None

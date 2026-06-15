@@ -299,6 +299,10 @@ class Simulator:
         self.smem = SharedMemory()
         self.param_values = self._bind_params()
         self.shared_vars = self._bind_shared()
+        self._float_cache: dict[str, bool] = {}     # memoize _is_float per opcode
+        # Fragment (2-tuple) registers only arise from ldmatrix; if the kernel has
+        # none, the arithmetic path can skip the per-op fragment check entirely.
+        self._has_frag = any(i.base == "ldmatrix" for i in kernel.instrs)
 
     def _bind_shared(self) -> dict[str, int]:
         vars_: dict[str, int] = {}
@@ -635,7 +639,12 @@ class Simulator:
 
     # -- opcode groups -----------------------------------------------------
     def _is_float(self, op: str) -> bool:
-        return any(q in op for q in (".f32", ".f64", ".f16"))
+        c = self._float_cache
+        r = c.get(op)
+        if r is None:
+            r = ".f32" in op or ".f64" in op or ".f16" in op
+            c[op] = r
+        return r
 
     def _do_load(self, t: Thread, op: str, a: list[str], line: int = None):
         dst, mem = a[0], a[1]
@@ -790,14 +799,15 @@ class Simulator:
         return self._rval(t, tok)
 
     def _do_arith(self, t: Thread, op: str, a: list[str]):
-        base = op.split(".")[0]
+        base = op.split(".", 1)[0]
         flt = self._is_float(op)
         raw = [self._rval(t, x) for x in a[1:]]
         # Fragment-aware: ldmatrix loads a register as a 2-tuple of f16 halves. A
         # scalar op on a fragment (e.g. inductor scaling a loaded tile by 1/N
         # before a tensor-core mean reduction) distributes over both halves and
-        # stays a fragment, so a later mma/store still sees a pair.
-        if any(isinstance(v, tuple) for v in raw):
+        # stays a fragment, so a later mma/store still sees a pair. Only kernels
+        # that use ldmatrix can produce fragments, so skip the check otherwise.
+        if self._has_frag and any(type(v) is tuple for v in raw):
             return tuple(
                 self._arith_scalar(base, op, flt,
                                    [self._coerce(v[h] if isinstance(v, tuple) else v, flt)
