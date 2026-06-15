@@ -596,10 +596,16 @@ class Simulator:
         elif base == "selp":
             cond = self._rval(t, a[3])           # selp d, a, b, c => d = a if c else b
             tv, fv = self._rval(t, a[1]), self._rval(t, a[2])
-            if isinstance(cond, bool):
-                t.regs[a[0]] = tv if cond else fv
+            try:
+                concrete = _pred_true(cond)       # bool/int/SymEngine number?
+            except TypeError:
+                concrete = None                   # symbolic relational
+            if concrete is not None:
+                t.regs[a[0]] = tv if concrete else fv
             else:                                 # data-dependent select -> Piecewise
-                t.regs[a[0]] = sp.Piecewise((sp.sympify(tv), cond), (sp.sympify(fv), True))
+                # SymEngine needs its own Boolean for the catch-all (Python True
+                # would be coerced to the integer One, not a condition).
+                t.regs[a[0]] = sp.Piecewise((sp.sympify(tv), cond), (sp.sympify(fv), sp.true))
         elif base in ("and", "or", "xor", "not", "shl", "shr"):
             t.regs[a[0]] = self._do_bitwise(t, op, a)
         elif base == "bfi":   # bit-field insert: d = b with len bits of a at pos
