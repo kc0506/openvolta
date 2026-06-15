@@ -15,7 +15,7 @@ def categorize(res):
         if "bit-level float" in d: return "BIT_FLOAT(exp)", ""
         op = d.split("opcode")[-1].split("not supported")[0].strip(" ':")[:18] if "opcode" in d else d[:24]
         return "UNSUPPORTED", op
-    if "data race" in r: return "DATA_RACE", ""
+    if "race" in (r + d).lower(): return "DATA_RACE", ""
     if "SimError" in r: return "SIM_ERR", d[:36]
     return "NOT_EQUIV", ""
 

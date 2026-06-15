@@ -899,7 +899,8 @@ class Simulator:
             v = self._rval(t, tok)
             try:
                 return int(v)
-            except TypeError:
+            except (TypeError, RuntimeError):   # SymEngine raises RuntimeError
+                                                # ("Symbol cannot be evaluated")
                 raise UnsupportedInstruction(
                     f"{op}: bitwise op on a symbolic floating-point value — this is "
                     f"bit-level float manipulation (e.g. the exp2 exponent trick "
