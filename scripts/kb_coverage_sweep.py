@@ -4,6 +4,16 @@ from volta_mini.kernelbench import load_problem, capture_inductor_ptx, tautology
 L1="/tmp2/b10401006/pdp/KernelBench/KernelBench/level1"
 class TO(Exception): pass
 signal.signal(signal.SIGALRM, lambda s,f:(_ for _ in ()).throw(TO()))
+
+# Problems already measured as intractable to *simulate* — re-running them each
+# sweep just burns minutes on the same TIMEOUT. When inductor is forced to emit a
+# Triton conv it produces an implicit-GEMM kernel whose per-instruction tensor-core
+# bookkeeping (ldmatrix/mma resolved in Python, thousands of times) dominates;
+# this is not a symbolic-construction cost, so SymEngine does not help it. We skip
+# these and record the known verdict instead of recomputing it.
+SKIP = {n: ("TIMEOUT", "implicit-GEMM conv: per-instruction mma/ldmatrix cost")
+        for n in (50, 54, 59, 60, 63, 66, 83)}
+
 def find(n):
     g=glob.glob(f"{L1}/{n}_*.py"); return g[0] if g else None
 
@@ -23,6 +33,9 @@ def sweep_one(n, max_dim=16):
     p=find(n)
     if not p: return "NO_FILE",""
     name=os.path.basename(p)[3:][:30]
+    if n in SKIP:
+        cat, note = SKIP[n]
+        return cat, f"{name} (skipped: {note})"
     try: model, inputs = load_problem(p, max_dim=max_dim)
     except Exception as e: return "LOAD_ERR", type(e).__name__
     ks=None
