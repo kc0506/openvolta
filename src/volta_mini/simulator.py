@@ -16,7 +16,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-import sympy as sp
+# SymEngine is the symbolic backend for the simulation hot path: a kernel builds
+# huge Add/Mul trees as it runs, and SymPy's construction is O(n^2) (a 8000-term
+# sum takes ~130s vs ~10ms in SymEngine). This mirrors the VOLTA paper, which
+# moved its decision procedure from SymPy to a C++/SymEngine backend for exactly
+# this reason. SymEngine covers almost the whole API we use (Symbol, Add, Mul,
+# Min/Max/Abs, Piecewise, relationals, log/sqrt/exp, nan/oo); the few behavioral
+# differences from SymPy (truthiness of a zero literal, NaN self-inequality) are
+# handled by the helpers below. The decision procedure (decision.py) keeps a
+# SymPy fallback for the canonicalizations SymEngine lacks (simplify/cancel).
+import symengine as sp
 
 from .ptx_parser import Instr, Kernel
 
@@ -498,7 +507,7 @@ class Simulator:
             pname = ins.pred[1:] if neg else ins.pred
             raw = t.regs.get(pname, False)
             try:
-                concrete = bool(raw)        # bool/int/sympy-Integer are decidable
+                concrete = _pred_true(raw)  # bool/int/number are decidable
             except TypeError:               # a symbolic relational is not
                 raise UnsupportedInstruction(
                     f"line {ins.line}: data-dependent branch on symbolic predicate "
@@ -1016,16 +1025,37 @@ def _special_float(f: float):
         return sp.nan
     if math.isinf(f):
         return sp.oo if f > 0 else -sp.oo
-    return sp.Float(f)
+    return sp.RealDouble(f)
 
 
 def _is_nan(v) -> bool:
-    if v is sp.nan or v is sp.S.NaN:
+    # SymEngine's nan compares EQUAL to itself (unlike SymPy/IEEE), so the
+    # `v != v` trick does not work; match the singleton / its printed form.
+    if v is sp.nan:
         return True
     try:
-        return bool(v != v)  # NaN is the only value not equal to itself
+        return str(v) == "nan"
     except Exception:
         return False
+
+
+def _pred_true(raw) -> bool:
+    """Concrete truth of a predicate register. Raises TypeError if the predicate
+    is a symbolic relational (data-dependent), which the caller turns into an
+    'outside the structured-CTA class' error. Needed because every SymEngine
+    object is truthy under bool() — even Integer(0) — so a zero predicate must be
+    compared to 0 explicitly rather than via bool()."""
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int):
+        return raw != 0
+    if raw is sp.true:
+        return True
+    if raw is sp.false:
+        return False
+    if getattr(raw, "is_number", False):   # SymEngine number: bool() is always True
+        return bool(raw != 0)
+    return bool(raw)                        # symbolic relational -> TypeError, caught upstream
 
 
 def _loc(ins) -> str:

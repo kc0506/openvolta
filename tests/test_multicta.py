@@ -6,7 +6,7 @@ reducers are commutative and associative over the reals, so the result is
 independent of the block interleaving. Non-atomic cross-block writes to the same
 cell are reported as a grid-level data race.
 """
-import sympy as sp
+import symengine as sp   # the simulator's symbolic backend
 
 from volta_mini import decision
 from volta_mini.checker import check
@@ -83,7 +83,9 @@ def test_atomic_rmw_min_max_are_order_independent():
             g2.atomic_rmw(base, v, kind, ctaid=0)
         v1 = g1.store[("y", 0)]
         v2 = g2.store[("y", 0)]
-        assert sp.simplify(v1 - v2) == 0, f"{kind}: {v1} vs {v2}"
+        # min/max canonicalize their args, so the two visit orders build the
+        # identical node — structurally equal (decision.equal also proves it).
+        assert decision.equal(v1, v2), f"{kind}: {v1} vs {v2}"
         assert v1.func is reducer
 
 

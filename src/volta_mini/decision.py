@@ -1,47 +1,79 @@
 """Decision procedure for symbolic equality over the reals.
 
-VOLTA builds f - g and checks whether it canonicalizes to zero.  We mirror that
-with SymPy: try cheap canonicalizations first (expand of polynomials, then
-exp/log combination for softmax-style identities), and only fall back to the
-heavier `simplify` if needed.  Floating point is modeled as the reals, matching
-the paper's `-ffast-math`-style convention.
+VOLTA builds f - g and checks whether it canonicalizes to zero. We mirror that
+with a fast SymEngine path and a SymPy fallback:
+
+- SymEngine `expand` is a COMPLETE and fast decision for polynomials, which is
+  what conv / matmul / reduction kernels produce (and what SymPy's O(n^2)
+  construction choked on). This is the common case and stays in SymEngine.
+- Only transcendental / select forms (softmax exp-log identities, relu/clamp
+  Piecewise) need the heavier canonicalizations (cancel, logcombine, simplify,
+  Piecewise-as-set) that SymEngine lacks. Those expressions are small, so we
+  convert them to SymPy and run the original reasoning there.
+
+Floating point is modeled as the reals, matching the paper's `-ffast-math`-style
+convention.
 """
 from __future__ import annotations
 
-import sympy as sp
+import symengine as sp
+import sympy as _spy
+
+# Substrings whose presence in an expanded expression means `expand` alone is not
+# a complete decision, so we fall back to SymPy. Pure polynomials (conv, matmul,
+# sum/mean reductions) contain none of these and are decided entirely in
+# SymEngine. A miss here only costs completeness (we may fail to prove a true
+# equality and instead report a decision limitation), never soundness.
+_NEEDS_SYMPY = ("exp", "log", "sqrt", "Piecewise", "min", "max", "abs", "erf")
 
 
-def is_zero(expr: sp.Expr) -> bool:
-    expr = sp.sympify(expr)
-    if expr == 0:
-        return True
-    # polynomial / rational canonicalization
-    e = sp.expand(expr)
+def _to_sympy(expr):
+    return _spy.sympify(expr)
+
+
+def is_zero(expr) -> bool:
+    e = sp.sympify(expr)
     if e == 0:
         return True
-    e = sp.cancel(e)
+    ex = sp.expand(e)                 # complete & fast for polynomials
+    if ex == 0:
+        return True
+    s = str(ex)
+    if any(tok in s for tok in _NEEDS_SYMPY):
+        return _is_zero_sympy(_to_sympy(e))
+    return False
+
+
+def _is_zero_sympy(expr) -> bool:
+    """The heavier SymPy canonicalizations, for transcendental / select forms."""
+    expr = _spy.sympify(expr)
+    if expr == 0:
+        return True
+    e = _spy.cancel(_spy.expand(expr))
     if e == 0:
         return True
     # exp/log identities (softmax: e^a / e^b == e^(a-b), etc.). Max/Min are kept
     # opaque here so softmax/attention prove fast.
-    e = sp.powsimp(sp.expand_power_exp(sp.logcombine(e, force=True)), force=True)
-    e = sp.expand(e)
+    e = _spy.powsimp(_spy.expand_power_exp(_spy.logcombine(e, force=True)), force=True)
+    e = _spy.expand(e)
     if e == 0:
         return True
     # data-dependent selects (relu/clamp via selp): the difference becomes a
     # Piecewise once Max/Min are rewritten. Decide it per branch.
-    if expr.has(sp.Piecewise, sp.Max, sp.Min):
+    if expr.has(_spy.Piecewise, _spy.Max, _spy.Min):
         if _piecewise_is_zero(expr):
             return True
     # last resort
-    return sp.simplify(expr) == 0
+    return _spy.simplify(expr) == 0
 
 
-def _piecewise_is_zero(expr: sp.Expr) -> bool:
+def _piecewise_is_zero(expr) -> bool:
     """Is `expr` identically zero, where it is a Piecewise (after rewriting any
     Max/Min)? Check each branch is zero on the region where it is active. Sound
     for the single-variable case (e.g. pointwise relu); returns False (i.e.
-    'not proven') for genuinely multivariate selects we cannot decide here."""
+    'not proven') for genuinely multivariate selects we cannot decide here.
+    Operates on SymPy expressions (SymEngine has no as_set/rewrite)."""
+    sp = _spy
     try:
         e = sp.piecewise_fold(expr.rewrite(sp.Piecewise))
     except Exception:
@@ -66,7 +98,7 @@ def _piecewise_is_zero(expr: sp.Expr) -> bool:
     return True
 
 
-def equal(f: sp.Expr, g: sp.Expr) -> bool:
+def equal(f, g) -> bool:
     f, g = sp.sympify(f), sp.sympify(g)
     # Structural equality first: identical expressions are equal even when they
     # contain a NaN/oo (where f - g would be NaN, not 0) — e.g. a kernel checked
@@ -76,7 +108,7 @@ def equal(f: sp.Expr, g: sp.Expr) -> bool:
     return is_zero(f - g)
 
 
-def counterexample(f: sp.Expr, g: sp.Expr, *, tries: int = 60):
+def counterexample(f, g, *, tries: int = 60):
     """Find a concrete input where f != g, returned as (point, fval, gval).
 
     The free symbols ARE the input tensor elements (named "<tensor>_<index>"),
@@ -108,11 +140,11 @@ def counterexample(f: sp.Expr, g: sp.Expr, *, tries: int = 60):
             point = trial
         else:
             scale = 1.0 + trial % 8
-            point = {s: sp.Float(rng.uniform(-scale, scale)) for s in syms}
+            point = {s: sp.RealDouble(rng.uniform(-scale, scale)) for s in syms}
         try:
-            fv = float(f.subs(point).evalf())
-            gv = float(g.subs(point).evalf())
-        except (TypeError, ValueError):
+            fv = float(f.subs(point))
+            gv = float(g.subs(point))
+        except (TypeError, ValueError, RuntimeError):
             continue
         if abs(fv - gv) > 1e-7 * (1.0 + abs(fv) + abs(gv)):
             return {str(s): float(v) for s, v in point.items()}, fv, gv

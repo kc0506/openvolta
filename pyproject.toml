@@ -6,6 +6,7 @@ readme = "README.md"
 # Upper bound is dictated by Triton, which has no wheels for Python 3.14 yet.
 requires-python = ">=3.10,<3.14"
 dependencies = [
+    "symengine>=0.14.1",
     "sympy>=1.13",
 ]
 
